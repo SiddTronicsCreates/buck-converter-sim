@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Closed-Loop DC-DC Buck Converter Simulator</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 1.4rem; margin-bottom: 4px; }
+    p.sub { color: #94a3b8; font-size: 0.9rem; margin-top: 0; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: 280px 1fr; gap: 20px; }
+    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; }
+    .control { margin-bottom: 14px; }
+    .control label { display: flex; justify-content: space-between; font-size: 0.85rem; margin-bottom: 4px; color: #cbd5e1; }
+    input[type="range"] { width: 100%; accent-color: #38bdf8; }
+    canvas { width: 100%; height: 220px; background: #0b1120; border-radius: 6px; border: 1px solid #334155; display: block; margin-bottom: 14px; }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; text-align: center; }
+    .metric { background: #0f172a; padding: 10px; border-radius: 6px; border: 1px solid #334155; }
+    .metric span { display: block; font-size: 0.75rem; color: #94a3b8; }
+    .metric strong { font-size: 1.05rem; color: #38bdf8; }
+    @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Closed-Loop PID DC-DC Buck Converter Simulator</h1>
+    <p class="sub">Discrete-time state-space solver modeling inductor current (iL), output voltage (Vout), and PWM duty cycle.</p>
+
+    <div class="grid">
+      <div class="panel">
+        <div class="control"><label>Input Voltage (Vin) <span id="v_in_val">24 V</span></label><input type="range" id="v_in" min="12" max="48" step="1" value="24"></div>
+        <div class="control"><label>Target Output (Vref) <span id="v_ref_val">5.0 V</span></label><input type="range" id="v_ref" min="3.3" max="15" step="0.1" value="5.0"></div>
+        <div class="control"><label>Load Resistance (R) <span id="r_load_val">5 Ω</span></label><input type="range" id="r_load" min="1" max="25" step="0.5" value="5"></div>
+        <div class="control"><label>Inductance (L) <span id="ind_val">47 µH</span></label><input type="range" id="ind" min="10" max="220" step="1" value="47"></div>
+        <div class="control"><label>Capacitance (C) <span id="cap_val">100 µF</span></label><input type="range" id="cap" min="22" max="470" step="1" value="100"></div>
+        <div class="control"><label>Switching Freq (fsw) <span id="fsw_val">50 kHz</span></label><input type="range" id="fsw" min="20" max="150" step="5" value="50"></div>
+        <div class="control"><label>Proportional Gain (Kp) <span id="kp_val">0.08</span></label><input type="range" id="kp" min="0.01" max="0.30" step="0.01" value="0.08"></div>
+        <div class="control"><label>Integral Gain (Ki) <span id="ki_val">120</span></label><input type="range" id="ki" min="10" max="500" step="10" value="120"></div>
+      </div>
+
+      <div class="panel">
+        <canvas id="vChart" width="600" height="220"></canvas>
+        <canvas id="iChart" width="600" height="220"></canvas>
+        <div class="metrics">
+          <div class="metric"><span>Steady-State Vout</span><strong id="m_vout">--</strong></div>
+          <div class="metric"><span>Peak-to-Peak Ripple</span><strong id="m_ripple">--</strong></div>
+          <div class="metric"><span>Steady Duty Cycle</span><strong id="m_duty">--</strong></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ids = ['v_in', 'v_ref', 'r_load', 'ind', 'cap', 'fsw', 'kp', 'ki'];
+    const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
+
+    function simulate() {
+      const Vin = +els.v_in.value;
+      const Vref = +els.v_ref.value;
+      const R = +els.r_load.value;
+      const L = +els.ind.value * 1e-6;
+      const C = +els.cap.value * 1e-6;
+      const fsw = +els.fsw.value * 1e3;
+      const Kp = +els.kp.value;
+      const Ki = +els.ki.value;
+
+      document.getElementById('v_in_val').textContent = `${Vin} V`;
+      document.getElementById('v_ref_val').textContent = `${Vref.toFixed(1)} V`;
+      document.getElementById('r_load_val').textContent = `${R} Ω`;
+      document.getElementById('ind_val').textContent = `${els.ind.value} µH`;
+      document.getElementById('cap_val').textContent = `${els.cap.value} µF`;
+      document.getElementById('fsw_val').textContent = `${els.fsw.value} kHz`;
+      document.getElementById('kp_val').textContent = Kp.toFixed(2);
+      document.getElementById('ki_val').textContent = Ki;
+
+      const tTotal = 0.0025; // 2.5 ms transient window
+      const dt = 1 / (fsw * 20); // 20 sub-steps per PWM period
+      const steps = Math.floor(tTotal / dt);
+      const Tsw = 1 / fsw;
+
+      let vC = 0, iL = 0, integral = 0, duty = Math.min(0.95, Vref / Vin);
+      let swTimer = 0;
+      const vHist = [], iHist = [];
+      const stride = Math.max(1, Math.floor(steps / 600));
+
+      for (let n = 0; n < steps; n++) {
+        swTimer += dt;
+        if (swTimer >= Tsw) {
+          swTimer -= Tsw;
+          const err = Vref - vC;
+          integral = Math.max(-0.5, Math.min(0.5, integral + err * Tsw));
+          duty = Math.max(0.02, Math.min(0.95, Kp * err + Ki * integral));
+        }
+
+        const swOn = (swTimer / Tsw) < duty;
+        const vL = swOn ? (Vin - vC) : (iL > 0 ? -vC : 0); // DCM diode clamping
+        iL = Math.max(0, iL + (vL / L) * dt);
+        const iC = iL - (vC / R);
+        vC = Math.max(0, vC + (iC / C) * dt);
+
+        if (n % stride === 0) {
+          vHist.push(vC);
+          iHist.push(iL);
+        }
+      }
+
+      const tailV = vHist.slice(-100);
+      const vAvg = tailV.reduce((a, b) => a + b, 0) / tailV.length;
+      const vRip = (Math.max(...tailV) - Math.min(...tailV)) * 1000;
+
+      document.getElementById('m_vout').textContent = `${vAvg.toFixed(2)} V`;
+      document.getElementById('m_ripple').textContent = `${vRip.toFixed(1)} mV`;
+      document.getElementById('m_duty').textContent = `${(duty * 100).toFixed(1)}%`;
+
+      drawPlot('vChart', vHist, '#38bdf8', `Output Voltage Vout (Target: ${Vref.toFixed(1)}V)`, Vref);
+      drawPlot('iChart', iHist, '#34d399', 'Inductor Current iL (A)', null);
+    }
+
+    function drawPlot(canvasId, data, color, title, refLine) {
+      const c = document.getElementById(canvasId);
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, c.width, c.height);
+
+      const maxVal = Math.max(...data, refLine || 0) * 1.15 || 1;
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1;
+      for (let g = 1; g < 4; g++) {
+        const y = (c.height / 4) * g;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c.width, y); ctx.stroke();
+      }
+
+      if (refLine !== null) {
+        const ry = c.height - (refLine / maxVal) * (c.height - 24) - 10;
+        ctx.strokeStyle = '#f59e0b';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(0, ry); ctx.lineTo(c.width, ry); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      data.forEach((val, idx) => {
+        const x = (idx / (data.length - 1)) * c.width;
+        const y = c.height - (val / maxVal) * (c.height - 24) - 10;
+        idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '12px system-ui';
+      ctx.fillText(title, 10, 18);
+    }
+
+    ids.forEach(id => els[id].addEventListener('input', simulate));
+    simulate();
+  </script>
+</body>
+</html>
